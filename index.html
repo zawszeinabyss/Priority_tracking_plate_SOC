@@ -5,7 +5,7 @@
 <meta name="viewport"
       content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="theme-color" content="#080d1d">
-<title>Truck Check V07.2</title>
+  <title>Truck Check V07.3</title>
 
 <style>
   * { box-sizing: border-box; }
@@ -206,6 +206,17 @@ label[for="manualInput"]{margin:0 0 8px;font-size:13px}
 #retryCamera{min-height:44px;margin-top:8px}
 @media(max-height:700px){.viewer{height:180px}main{padding-top:8px}header{margin-bottom:8px}#accountBar{margin-bottom:8px}}
 
+  .modes {display:flex;gap:6px;padding:5px;background:#101b30;border-radius:16px;margin:14px 0}
+  .modes button {margin:0;flex:1;font-size:15px;background:transparent;color:#b5c8e0;padding:13px 4px}
+  .modes [aria-pressed=true] {background:#296597;color:white}
+  #parkingDialog {width:min(92vw,470px);background:#102337;color:white;border:1px solid #56728a;
+    border-radius:24px;text-align:center;padding:62px 14px 38px;overflow-wrap:anywhere}
+  #parkingDialog::backdrop {background:#040b17dc}
+  #dismiss {position:absolute;top:10px;right:10px;width:46px;height:46px;padding:0;margin:0;background:#263f55;color:white;font-size:24px}
+  #parkingPlate {font-size:24px;font-weight:700;letter-spacing:1px}
+  #locationText {font-size:clamp(34px,10vw,58px);line-height:1.12;margin:16px 0;color:#7deac4;text-transform:uppercase}
+  #locationText.missing {color:#ffcb88}
+  #parkingStatus {text-align:center;color:#9fd6ff}
 </style>
 
 <script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/ort.wasm.min.js"></script>
@@ -218,7 +229,7 @@ label[for="manualInput"]{margin:0 0 8px;font-size:13px}
       <div class="brand">BD MEGA · TRUCK CHECK</div>
       <h1>Quét BKS</h1>
     </div>
-    <span class="badge">V07.2</span>
+    <span class="badge">V07.3</span>
   </header>
 
   <section id="loginGate" class="card">
@@ -234,6 +245,16 @@ label[for="manualInput"]{margin:0 0 8px;font-size:13px}
     <button id="logoutButton" type="button">Đăng xuất</button>
   </section>
   <div id="scannerContent" hidden>
+  <div class="modes" role="group" aria-label="Chế độ">
+    <button type="button" id="utMode" aria-pressed="true">Kiểm tra UT</button>
+    <button type="button" id="parkMode" aria-pressed="false">Đậu xe lễ</button>
+  </div>
+  <p id="parkingStatus" role="status" hidden></p>
+  <dialog id="parkingDialog" aria-labelledby="locationText" aria-describedby="parkingPlate">
+    <button id="dismiss" type="button" aria-label="Đóng kết quả" autofocus>✕</button>
+    <div id="parkingPlate"></div>
+    <h2 id="locationText"></h2>
+  </dialog>
   <section class="viewer">
     <video id="video" autoplay muted playsinline></video>
     <div id="guide" hidden>
@@ -271,7 +292,7 @@ label[for="manualInput"]{margin:0 0 8px;font-size:13px}
   </details>
   </div>
   <p id="logStatus" role="status" class="note" style="text-align:center"></p>
-<footer>Truck Check V07.2 · Lưu lịch sử kiểm tra</footer>
+<footer>Truck Check V07.3 · Lưu lịch sử kiểm tra</footer>
 
   <canvas id="modelCanvas" width="128" height="64" hidden></canvas>
 </main>
@@ -326,6 +347,64 @@ label[for="manualInput"]{margin:0 0 8px;font-size:13px}
   let selectedPlate = '';
   let selectedUntil = 0;
   let manualUntil = 0;
+  let parking = false, plan = null, planSeq = 0, planTimer;
+  const popup = $('parkingDialog');
+  const parkingReady = () => allowed() && plan && Date.now()-plan.time < CFG.maxSourceAgeMs;
+  async function loadParking() {
+    if (!parking || !auth.token || document.hidden) return;
+    clearTimeout(planTimer);
+    const seq = ++planSeq;
+    try {
+      const data = await apiCall({action:'parkingSource',sessionToken:auth.token});
+      if (seq !== planSeq) return;
+      if (data.sourceType !== 'PARKING' || !Array.isArray(data.entries) || !data.entries.length ||
+          data.entries.some(x=>!Array.isArray(x)||!plausible(x[0])||typeof x[1]!=='string'||!x[1].trim())) {
+        throw Error('Plan không hợp lệ.');
+      }
+      const map = new Map(data.entries);
+      if (map.size !== data.count || map.size !== data.entries.length) throw Error('Số xe không khớp.');
+      plan = {map,time:Date.now()};
+      $('parkingStatus').textContent = 'Đậu xe lễ · '+map.size+' xe';
+    } catch(e) {
+      if (seq !== planSeq) return;
+      if (['UNAUTHORIZED','FORBIDDEN'].includes(e.code)) return closeSession(e.message);
+      plan = null;
+      $('parkingStatus').textContent = e.message+' Đang thử lại…';
+    } finally {
+      if (seq === planSeq && parking && !document.hidden) planTimer=setTimeout(loadParking,plan?CFG.refreshMs:5000);
+    }
+  }
+  function mode(next) {
+    if (popup.open || next===parking) return;
+    parking=next;
+    planSeq++; clearTimeout(planTimer); plan=null;
+    $('utMode').setAttribute('aria-pressed',String(!next));
+    $('parkMode').setAttribute('aria-pressed',String(next));
+    $('sourceStatus').hidden=$('result').hidden=next;
+    $('parkingStatus').hidden=!next;
+    $('manualInput').value='';
+    selectedPlate=cam.candidate=''; cam.hits=manualUntil=selectedUntil=0;
+    if (next) {
+      $('parkingStatus').textContent='Đang tải vị trí đậu…';
+      void loadParking();
+    } else render('Kiểm tra UT','Quét hoặc nhập biển số.');
+  }
+  function showParking(plate,method) {
+    if (popup.open || !parkingReady()) return;
+    const location=plan.map.get(plate);
+    $('parkingPlate').textContent=plate;
+    $('locationText').textContent=location || 'Không có trong plan';
+    $('locationText').className=location?'':'missing';
+    popup.showModal();
+    queueLog(plate,method);
+  }
+  $('parkMode').onclick=()=>mode(true);
+  $('utMode').onclick=()=>mode(false);
+  $('dismiss').onclick=()=>popup.close();
+  popup.onclose=()=>{
+    $('manualInput').value='';
+    cam.candidate=''; cam.hits=0; manualUntil=performance.now()+1500;
+  };
 
   function normalize(value) {
     return String(value || '')
@@ -384,14 +463,15 @@ label[for="manualInput"]{margin:0 0 8px;font-size:13px}
   let logSending = false;
   let logRetryTimer;
   function queueLog(plate, method) {
-    if (!sourceReady()) return;
-    const now=Date.now(), previous=lastLogged.get(plate);
+    if (parking ? !parkingReady() : !sourceReady()) return;
+    const key=(parking?'P:':'U:')+plate;
+    const now=Date.now(), previous=lastLogged.get(key);
     // Same plate held in view stays one event. A 10s absence permits another.
-    if(previous && now-previous<10000) { lastLogged.set(plate,now); return; }
+    if(previous && now-previous<10000) { lastLogged.set(key,now); return; }
     if(logQueue.length>=50) { $('logStatus').textContent='Hàng đợi log đầy. Lượt này chưa được lưu.'; return; }
     for(const [p,t] of lastLogged) if(now-t>60000) lastLogged.delete(p);
-    lastLogged.set(plate,now);
-    logQueue.push({eventId:randomHex(),plate,method,capturedAt:now,priorityClient:ut.snapshot.plates.has(plate),token:auth.token});
+    lastLogged.set(key,now);
+    logQueue.push({action:parking?'parkingLog':'log',eventId:randomHex(),plate,method,capturedAt:now,priorityClient:parking?undefined:ut.snapshot.plates.has(plate),token:auth.token});
     void sendLogs();
   }
   async function sendLogs() {
@@ -401,7 +481,7 @@ label[for="manualInput"]{margin:0 0 8px;font-size:13px}
     const item=logQueue[0], epoch=auth.epoch;
     $('logStatus').textContent='Đang lưu lượt kiểm tra…';
     try {
-      await apiCall({action:'log',sessionToken:item.token,eventId:item.eventId,plate:item.plate,method:item.method,capturedAt:item.capturedAt,priorityClient:item.priorityClient});
+      await apiCall({action:item.action,sessionToken:item.token,eventId:item.eventId,plate:item.plate,method:item.method,capturedAt:item.capturedAt,priorityClient:item.priorityClient});
       if(epoch!==auth.epoch) return;
       logQueue.shift();
       $('logStatus').textContent=logQueue.length ? 'Còn '+logQueue.length+' lượt chờ lưu.' : 'Đã lưu lượt kiểm tra.';
@@ -449,6 +529,8 @@ label[for="manualInput"]{margin:0 0 8px;font-size:13px}
   }
 
   function closeSession(message = 'Vui lòng đăng nhập để tiếp tục.') {
+    if (popup.open) popup.close();
+    mode(false);
     auth.epoch++;
     const lostLogs = logQueue.length;
     logQueue.length=0; lastLogged.clear(); clearTimeout(logRetryTimer);
@@ -629,6 +711,14 @@ label[for="manualInput"]{margin:0 0 8px;font-size:13px}
 
     if (!allowed()) return;
     const plate = normalize($('manualInput').value);
+    if (parking) {
+      if (!parkingReady()) { $('parkingStatus').textContent='Chưa có plan khả dụng. Chờ tải lại.'; return; }
+      if (!plausible(plate)) { $('parkingStatus').textContent='Kiểm tra lại biển số.'; return; }
+      $('manualInput').blur();
+      $('parkingStatus').textContent='Đậu xe lễ · '+plan.map.size+' xe';
+      showParking(plate,'MANUAL');
+      return;
+    }
     manualUntil = performance.now() + CFG.manualHoldMs;
     cam.candidate = '';
     cam.hits = 0;
@@ -845,6 +935,7 @@ label[for="manualInput"]{margin:0 0 8px;font-size:13px}
       cam.candidateAt = now;
 
       if (cam.hits >= CFG.stableRequired) {
+        if (parking) { showParking(result.plate,'OCR'); return; }
         selectedPlate = result.plate;
         selectedUntil = now + CFG.ocrHoldMs;
         lookup(selectedPlate);
@@ -974,6 +1065,10 @@ label[for="manualInput"]{margin:0 0 8px;font-size:13px}
   async function scan(token) {
     if (!allowed() || !cam.running || token !== cam.generation || document.hidden) return;
 
+    if (popup.open || (parking && !parkingReady())) {
+      scheduleScan(token,250);
+      return;
+    }
     if (cam.busy) {
       scheduleScan(token, 50);
       return;
@@ -992,6 +1087,7 @@ label[for="manualInput"]{margin:0 0 8px;font-size:13px}
     cam.busy = true;
 
     const began = performance.now();
+    const scanMode = parking;
     let input;
     let outputs;
 
@@ -1004,7 +1100,7 @@ label[for="manualInput"]{margin:0 0 8px;font-size:13px}
       });
 
       if (token !== cam.generation || !cam.running) return;
-      acceptOcr(decode(outputs.plate));
+      if (parking===scanMode && !popup.open) acceptOcr(decode(outputs.plate));
     } catch (error) {
       if (token === cam.generation) cameraError(error);
     } finally {
@@ -1028,6 +1124,7 @@ label[for="manualInput"]{margin:0 0 8px;font-size:13px}
 
   function resume() {
     if (document.hidden) return;
+    if (parking) void loadParking();
     if (auth.pending) void pollLogin();
     if (auth.token) {
       if (Date.now() >= auth.expiresAt) { closeSession('Phiên đã hết hạn. Vui lòng đăng nhập lại.'); return; }
